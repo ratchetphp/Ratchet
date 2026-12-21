@@ -32,6 +32,11 @@ class BinaryEcho implements \Ratchet\WebSocket\MessageComponentInterface {
     // This causes the Ratchet server to crash on test 2.7
     $wsServer->enableKeepAlive($loop, 600);
 
+    // Covers the compression cases (12.x and 13.x)
+    if (\Ratchet\RFC6455\Handshake\PermessageDeflateOptions::permessageDeflateSupported()) {
+        $wsServer->enablePerMessageDeflate();
+    }
+
     $app = new Ratchet\Http\HttpServer($wsServer);
 
     $server = new Ratchet\Server\IoServer($app, $sock, $loop);

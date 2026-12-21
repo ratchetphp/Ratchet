@@ -12,6 +12,7 @@ use Ratchet\RFC6455\Messaging\Frame;
 use Ratchet\RFC6455\Messaging\MessageBuffer;
 use Ratchet\RFC6455\Messaging\CloseFrameChecker;
 use Ratchet\RFC6455\Handshake\ServerNegotiator;
+use Ratchet\RFC6455\Handshake\PermessageDeflateOptions;
 use Ratchet\RFC6455\Handshake\RequestVerifier;
 use React\EventLoop\LoopInterface;
 use GuzzleHttp\Psr7\HttpFactory;
@@ -46,6 +47,16 @@ class WsServer implements HttpServerInterface {
      * @var \Ratchet\RFC6455\Handshake\ServerNegotiator
      */
     private $handshakeNegotiator;
+
+    /**
+     * @var bool
+     */
+    private $strictSubProtocols = true;
+
+    /**
+     * @var bool
+     */
+    private $perMessageDeflate = false;
 
     /**
      * @var \Closure
@@ -88,17 +99,7 @@ class WsServer implements HttpServerInterface {
 
         $this->closeFrameChecker   = new CloseFrameChecker;
 
-        if (self::isRFC6455v03()) {
-            $this->handshakeNegotiator = new ServerNegotiator(new RequestVerifier);
-        } else {
-            $this->handshakeNegotiator = new ServerNegotiator(new RequestVerifier, new HttpFactory);
-        }
-
-        $this->handshakeNegotiator->setStrictSubProtocolCheck(true);
-
-        if ($component instanceof WsServerInterface) {
-            $this->handshakeNegotiator->setSupportedSubProtocols($component->getSubProtocols());
-        }
+        $this->handshakeNegotiator = $this->createNegotiator();
 
         $this->pongReceiver = function() {};
 
@@ -106,6 +107,22 @@ class WsServer implements HttpServerInterface {
         $this->ueFlowFactory = function() use ($reusableUnderflowException) {
             return $reusableUnderflowException;
         };
+    }
+
+    private function createNegotiator() {
+        if (self::isRFC6455v03()) {
+            $negotiator = new ServerNegotiator(new RequestVerifier, $this->perMessageDeflate);
+        } else {
+            $negotiator = new ServerNegotiator(new RequestVerifier, new HttpFactory, $this->perMessageDeflate);
+        }
+
+        $negotiator->setStrictSubProtocolCheck($this->strictSubProtocols);
+
+        if ($this->delegate instanceof WsServerInterface) {
+            $negotiator->setSupportedSubProtocols($this->delegate->getSubProtocols());
+        }
+
+        return $negotiator;
     }
 
     private static function isRFC6455v03() {
@@ -135,20 +152,31 @@ class WsServer implements HttpServerInterface {
             return $conn->close();
         }
 
-        $wsConn = new WsConnection($conn);
+        $deflateOptions = $this->perMessageDeflate
+            ? PermessageDeflateOptions::fromRequestOrResponse($response)[0]
+            : PermessageDeflateOptions::createDisabled();
+
+        // The buffer deflates what the connection sends, so it exists before the connection does
+        $wsConn = null;
 
         $streamer = new MessageBuffer(
             $this->closeFrameChecker,
-            function(MessageInterface $msg) use ($wsConn) {
+            function(MessageInterface $msg) use (&$wsConn) {
                 $cb = $this->msgCb;
                 $cb($wsConn, $msg);
             },
-            function(FrameInterface $frame) use ($wsConn) {
+            function(FrameInterface $frame) use (&$wsConn) {
                 $this->onControlFrame($frame, $wsConn);
             },
             true,
-            $this->ueFlowFactory
+            $this->ueFlowFactory,
+            null,
+            null,
+            array($conn, 'send'),
+            $deflateOptions
         );
+
+        $wsConn = new WsConnection($conn, $deflateOptions->isEnabled() ? $streamer : null);
 
         $this->connections->offsetSet($conn, new ConnContext($wsConn, $streamer));
 
@@ -205,7 +233,17 @@ class WsServer implements HttpServerInterface {
     }
 
     public function setStrictSubProtocolCheck($enable) {
+        $this->strictSubProtocols = $enable;
         $this->handshakeNegotiator->setStrictSubProtocolCheck($enable);
+    }
+
+    /**
+     * Compress messages with clients that offer permessage-deflate (RFC 7692)
+     * @throws \Exception If PHP or its zlib extension can not deflate
+     */
+    public function enablePerMessageDeflate() {
+        $this->perMessageDeflate = true;
+        $this->handshakeNegotiator = $this->createNegotiator();
     }
 
     public function enableKeepAlive(LoopInterface $loop, $interval = 30) {
